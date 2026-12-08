@@ -52,10 +52,11 @@ class ServerEmailProcessor:
             return clean_sub.upper()
         return None
 
-    def get_excel_files_from_folder(self, folder_path, load_mode="latest"):
-        """Scans a folder path for Excel files, ignoring temporary lock files (~$).
-        load_mode='latest' returns only the newest modified Excel file.
-        load_mode='all' returns all Excel files in the folder."""
+    def get_excel_files_from_folder(self, folder_path, load_mode="all", recursive=True):
+        """Scans a folder (and all subfolders if recursive=True) for Excel files,
+        ignoring temporary lock files (~$).
+        load_mode='all' returns every Excel file found across the folder tree.
+        load_mode='latest' returns only the single newest modified Excel file."""
         if not folder_path or not os.path.isdir(folder_path):
             logging.warning(f"Folder not found: {folder_path}")
             return []
@@ -63,35 +64,47 @@ class ServerEmailProcessor:
         valid_extensions = (".xlsx", ".xlsm", ".xls")
         matched_files = []
 
-        for fname in os.listdir(folder_path):
-            if fname.startswith("~$"):
-                continue
-            if fname.lower().endswith(valid_extensions):
-                full_path = os.path.join(folder_path, fname)
-                if os.path.isfile(full_path):
-                    matched_files.append(full_path)
+        if recursive:
+            for root, _, files in os.walk(folder_path):
+                for fname in files:
+                    if fname.startswith("~$"):
+                        continue
+                    if fname.lower().endswith(valid_extensions):
+                        full_path = os.path.join(root, fname)
+                        if os.path.isfile(full_path):
+                            matched_files.append(full_path)
+        else:
+            for fname in os.listdir(folder_path):
+                if fname.startswith("~$"):
+                    continue
+                if fname.lower().endswith(valid_extensions):
+                    full_path = os.path.join(folder_path, fname)
+                    if os.path.isfile(full_path):
+                        matched_files.append(full_path)
 
         if not matched_files:
-            logging.warning(f"No Excel files found in folder: {folder_path}")
+            logging.warning(f"No Excel files found in '{folder_path}' (recursive={recursive}).")
             return []
 
         # Sort newest first by last modified timestamp
         matched_files.sort(key=os.path.getmtime, reverse=True)
 
-        if load_mode == "all":
-            logging.info(f"Found {len(matched_files)} Excel file(s) in '{folder_path}' (mode=all).")
-            return matched_files
+        if load_mode == "latest":
+            latest_file = matched_files[0]
+            logging.info(f"Auto-selected latest file in '{folder_path}': {latest_file}")
+            return [latest_file]
 
-        latest_file = matched_files[0]
-        logging.info(f"Auto-selected latest file in '{folder_path}': {os.path.basename(latest_file)}")
-        return [latest_file]
+        logging.info(f"Found {len(matched_files)} Excel file(s) in '{folder_path}' (including subfolders).")
+        return matched_files
 
     def _normalize_col(self, col_name):
         return re.sub(r'\s+', ' ', str(col_name).strip()).lower()
 
-    def load_excel_auto_adjust(self, file_path, expected_columns, app_column, preferred_sheet=None, max_header_scan_rows=15):
-        """Automatically detects the matching sheet and header row in any newly added Excel file
-        based on app_column and expected_columns, then normalizes matched column names."""
+    def load_excel_auto_adjust(self, file_path, root_folder, expected_columns, app_column,
+                               column_aliases=None, preferred_sheet=None, max_header_scan_rows=15):
+        """Automatically detects the matching sheet and header row in any Excel file
+        based on app_column and expected_columns, normalizes matched column names,
+        and derives 'Testing quarters' from subfolder/filename if absent in the sheet."""
         try:
             excel_file = pd.ExcelFile(file_path)
             sheets_to_check = list(excel_file.sheet_names)
@@ -101,6 +114,14 @@ class ServerEmailProcessor:
                 sheets_to_check.insert(0, preferred_sheet)
 
             expected_norm_set = {self._normalize_col(c) for c in expected_columns}
+            alias_map = {}
+            if column_aliases:
+                for canonical, aliases in column_aliases.items():
+                    for alias in aliases:
+                        alias_norm = self._normalize_col(alias)
+                        alias_map[alias_norm] = canonical
+                        expected_norm_set.add(alias_norm)
+
             app_col_norm = self._normalize_col(app_column)
 
             best_sheet = None
@@ -120,31 +141,45 @@ class ServerEmailProcessor:
                             best_sheet = sheet
                             best_header_row = row_idx
 
-                # Stop scanning other sheets if preferred sheet matched strongly
                 if preferred_sheet and sheet == preferred_sheet and best_score >= 2:
                     break
 
+            rel_display = os.path.relpath(file_path, root_folder)
+
             if best_sheet is None:
-                # Fallback to first sheet, row 0 if app_column wasn't found in preview
-                best_sheet = sheets_to_check[0]
-                best_header_row = 0
-                logging.warning(f"Could not auto-detect '{app_column}' header in '{os.path.basename(file_path)}'. Falling back to sheet '{best_sheet}', row 0.")
-            else:
-                logging.info(f"Loaded '{os.path.basename(file_path)}' -> Sheet: '{best_sheet}', Header Row: {best_header_row}")
+                logging.warning(f"Skipping '{rel_display}': '{app_column}' column not found in any sheet.")
+                return None
+
+            logging.info(f"Loaded '{rel_display}' -> Sheet: '{best_sheet}', Header Row: {best_header_row}")
 
             df = pd.read_excel(excel_file, sheet_name=best_sheet, header=best_header_row)
             df.columns = [re.sub(r'\s+', ' ', str(c).strip()) for c in df.columns]
 
-            # Map columns case-insensitively to the canonical names defined in expected_columns
+            # Map columns case-insensitively (plus configured aliases) to canonical names
             expected_norm_map = {self._normalize_col(c): c for c in expected_columns}
             rename_map = {}
             for col in df.columns:
                 norm = self._normalize_col(col)
                 if norm in expected_norm_map:
                     rename_map[col] = expected_norm_map[norm]
+                elif norm in alias_map:
+                    rename_map[col] = alias_map[norm]
 
             if rename_map:
                 df = df.rename(columns=rename_map)
+
+            # Drop duplicate column names if any exist in the sheet to prevent concat errors
+            df = df.loc[:, ~df.columns.duplicated()].copy()
+
+            # If 'Testing quarters' is expected for this report but missing in the file,
+            # auto-populate it using the subfolder path (or filename if directly in root folder)
+            if "Testing quarters" in expected_columns and "Testing quarters" not in df.columns:
+                rel_dir = os.path.relpath(os.path.dirname(file_path), root_folder)
+                if rel_dir in (".", ""):
+                    fallback_quarter = os.path.splitext(os.path.basename(file_path))[0]
+                else:
+                    fallback_quarter = rel_dir.replace(os.sep, " / ")
+                df["Testing quarters"] = fallback_quarter
 
             return df
 
@@ -153,7 +188,8 @@ class ServerEmailProcessor:
             return None
 
     def filter_and_save_report(self, report_config, application_code):
-        """Processes configured folder sources and returns: (output_html_path, application_name_found, is_present)"""
+        """Processes all configured folders/subfolders and returns:
+        (output_html_path, application_name_found, is_present)"""
         report_name = report_config['report_name']
         sections = report_config['sections']
 
@@ -229,20 +265,28 @@ class ServerEmailProcessor:
                 app_column = section['app_column']
                 app_name_column = section.get('app_name_column', 'Application Name')
                 columns_to_extract = section.get('columns_to_extract', [])
-                load_mode = section.get('load_mode', 'latest')
+                column_aliases = section.get('column_aliases', {})
+                load_mode = section.get('load_mode', 'all')
+                recursive = section.get('recursive', True)
                 preferred_sheet = section.get('preferred_sheet', None)
 
                 df_list = []
                 for folder_path in section['folder_paths']:
-                    excel_files = self.get_excel_files_from_folder(folder_path, load_mode=load_mode)
+                    excel_files = self.get_excel_files_from_folder(
+                        folder_path,
+                        load_mode=load_mode,
+                        recursive=recursive
+                    )
                     for file_path in excel_files:
                         temp_df = self.load_excel_auto_adjust(
                             file_path=file_path,
+                            root_folder=folder_path,
                             expected_columns=columns_to_extract,
                             app_column=app_column,
+                            column_aliases=column_aliases,
                             preferred_sheet=preferred_sheet
                         )
-                        if temp_df is not None and not temp_df.empty:
+                        if temp_df is not None and not temp_df.empty and app_column in temp_df.columns:
                             df_list.append(temp_df)
 
                 if not df_list:
@@ -256,7 +300,7 @@ class ServerEmailProcessor:
                     if not base_filtered_df.empty:
                         app_exists_in_report = True
 
-                        # Extract Application Name (supports 'Application Name' for Server VA and 'Application' for Server Config)
+                        # Extract Application Name ('Application Name' for Server VA, 'Application' for Server CIS)
                         if not found_app_name:
                             for name_col in [app_name_column, 'Application Name', 'Application']:
                                 if name_col in base_filtered_df.columns:
@@ -397,22 +441,25 @@ class ServerEmailProcessor:
             return message.SenderEmailAddress
 
     def process_core_logic(self, application_code, sender_email, entry_id, raw_subject):
-        """Core execution logic for Server VA and Server Config using dynamic folder paths."""
+        """Core execution logic for Server VA and Server CIS scanning all files and subfolders."""
         reports = [
             {
                 "report_name": "Server VA",
                 "sections": [
                     {
                         "title": "Server VA Data",
-                        # Provide the folder path only (script automatically picks up any newly added Excel file)
+                        # Scans this folder and ALL subfolders for every Excel file
                         "folder_paths": [
                             r'C:\Users\c-EltonC\crisil.com\Priyank Parmar - SCA_Data\Server VA'
                         ],
-                        # 'latest' = use newest modified file in folder; change to 'all' to merge all files in folder
-                        "load_mode": "latest",
-                        "preferred_sheet": None,  # Optional: set a sheet name or leave None for auto-detection
+                        "load_mode": "all",
+                        "recursive": True,
+                        "preferred_sheet": None,
                         "app_column": "Application Code",
                         "app_name_column": "Application Name",
+                        "column_aliases": {
+                            "Testing quarters": ["Testing Quarter", "Testing Quarters", "Testing_Quarters", "Quarter"]
+                        },
                         "columns_to_extract": [
                             "Application Code",
                             "Application Name",
@@ -423,25 +470,27 @@ class ServerEmailProcessor:
                             "Reported Date",
                             "Past Due aging",
                             "Owner",
-                            "Status"
+                            "Status",
+                            "Testing quarters"
                         ]
                     }
                 ]
             },
             {
-                "report_name": "Server Config",
+                "report_name": "Server CIS",
                 "sections": [
                     {
-                        "title": "Server Config Data",
-                        # Provide the folder path only (script automatically picks up any newly added Excel file)
+                        "title": "Server CIS Data",
+                        # Scans this folder and ALL subfolders for every Excel file
                         "folder_paths": [
-                            r'C:\Users\c-EltonC\crisil.com\Priyank Parmar - SCA_Data\Server Config'
+                            r'C:\Users\c-EltonC\crisil.com\Priyank Parmar - SCA_Data\Server CIS'
                         ],
-                        # 'latest' = use newest modified file in folder; change to 'all' to merge all files in folder
-                        "load_mode": "latest",
-                        "preferred_sheet": None,  # Optional: set a sheet name or leave None for auto-detection
+                        "load_mode": "all",
+                        "recursive": True,
+                        "preferred_sheet": None,
                         "app_column": "Application Code",
                         "app_name_column": "Application",
+                        "column_aliases": {},
                         "columns_to_extract": [
                             "Application Code",
                             "Application",
@@ -487,7 +536,7 @@ class ServerEmailProcessor:
                     subject=email_subject,
                     body=(
                         f"Hello,\n\n"
-                        f"Please find the requested Server VA and Server Config reports for {application_code} attached.\n\n"
+                        f"Please find the requested Server VA and Server CIS reports for {application_code} attached.\n\n"
                         f"Note: Only findings with an 'Open' or 'Exception' related status are included. "
                         f"If an assessment returns zero such findings, the report will explicitly indicate that it is clear.\n\n"
                         f"Regards,\nInfosec Team"
@@ -496,11 +545,11 @@ class ServerEmailProcessor:
                 )
             self.log_to_csv(entry_id, sender_email if sender_email else "N/A", raw_subject, True, "Success")
         else:
-            logging.info(f"Code '{application_code}' not found in Server VA or Server Config trackers. Triggering Out of Scope email.")
+            logging.info(f"Code '{application_code}' not found in Server VA or Server CIS trackers. Triggering Out of Scope email.")
             email_subject = f"RE: {application_code} - Application Not in Scope"
             body = (
                 f"Hello,\n\n"
-                f"The mentioned application code ({application_code}) is not present in Server VA or Server Config trackers. "
+                f"The mentioned application code ({application_code}) is not present in Server VA or Server CIS trackers. "
                 f"Application might not be in the Scope. Kindly reach out to Infosec_VAPT.\n\n"
                 f"Regards,\nInfosec Team"
             )
